@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2019-2025, RTE (http://www.rte-france.com)
+ * Copyright (c) 2019-2026, RTE (http://www.rte-france.com)
  * This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -26,11 +26,13 @@ import com.powsybl.network.conversion.server.dto.BoundaryInfos;
 import com.powsybl.network.conversion.server.dto.CaseInfos;
 import com.powsybl.network.conversion.server.dto.CompressionType;
 import com.powsybl.network.conversion.server.dto.EquipmentInfos;
+import com.powsybl.network.conversion.server.dto.ExportNetworkInfos;
 import com.powsybl.network.conversion.server.dto.TombstonedEquipmentInfos;
 import com.powsybl.network.store.client.NetworkStoreService;
 import com.powsybl.network.store.client.PreloadingStrategy;
 import com.powsybl.network.store.iidm.impl.NetworkFactoryImpl;
 import com.powsybl.network.store.iidm.impl.NetworkImpl;
+import com.powsybl.ws.commons.error.PowsyblWsProblemDetail;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -43,11 +45,14 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.cloud.stream.binder.test.OutputDestination;
+import org.springframework.cloud.stream.binder.test.TestChannelBinder;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.core.io.InputStreamResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.*;
 import org.springframework.messaging.Message;
+import org.springframework.messaging.MessagingException;
+import org.springframework.messaging.support.MessageBuilder;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
@@ -70,6 +75,8 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -132,6 +139,9 @@ class NetworkConversionTest {
     private OutputDestination output;
 
     @Autowired
+    private TestChannelBinder testChannelBinder;
+
+    @Autowired
     private ObjectMapper mapper;
 
     @MockitoBean
@@ -144,6 +154,7 @@ class NetworkConversionTest {
         networkConversionService.setFileSystem(fileSystem);
         networkConversionService.setCaseServerRest(caseServerRest);
         networkConversionService.setReportServerRest(reportServerRest);
+        testChannelBinder.resetLastError();
 
         createStorageDir();
     }
@@ -244,7 +255,6 @@ class NetworkConversionTest {
 
             Message<byte[]> successMessage1 = output.receive(1000, NETWORK_EXPORT_FINISHED);
             assertNotNull(successMessage1);
-            assertNull(successMessage1.getHeaders().get(NotificationService.HEADER_ERROR));
             assertNotNull(successMessage1.getHeaders().get(NotificationService.HEADER_EXPORT_UUID));
 
             UUID exportNetworkUuid2 = UUID.randomUUID();
@@ -259,7 +269,6 @@ class NetworkConversionTest {
 
             Message<byte[]> successMessage2 = output.receive(1000, NETWORK_EXPORT_FINISHED);
             assertNotNull(successMessage2);
-            assertNull(successMessage2.getHeaders().get(NotificationService.HEADER_ERROR));
 
             // takes the iidm.export.xml.indent param into account
             UUID exportNetworkUuid3 = UUID.randomUUID();
@@ -283,7 +292,6 @@ class NetworkConversionTest {
 
             Message<byte[]> successMessage3 = output.receive(1000, NETWORK_EXPORT_FINISHED);
             assertNotNull(successMessage3);
-            assertNull(successMessage3.getHeaders().get(NotificationService.HEADER_ERROR));
 
             //with fileName
             UUID exportNetworkUuid4 = UUID.randomUUID();
@@ -301,7 +309,6 @@ class NetworkConversionTest {
 
             Message<byte[]> successMessage4 = output.receive(1000, NETWORK_EXPORT_FINISHED);
             assertNotNull(successMessage4);
-            assertNull(successMessage4.getHeaders().get(NotificationService.HEADER_ERROR));
 
             // nonexistent variantId
             UUID exportNetworkUuid5 = UUID.randomUUID();
@@ -315,11 +322,9 @@ class NetworkConversionTest {
             assertNotNull(startMessage5);
             assertEquals("unknown_variant_id", startMessage5.getHeaders().get(NotificationService.HEADER_VARIANT_ID));
 
-            Message<byte[]> successMessage5 = output.receive(1000, NETWORK_EXPORT_FINISHED);
-            assertNotNull(successMessage5);
-            assertNotNull(successMessage5.getHeaders().get(NotificationService.HEADER_ERROR));
-            String errorMessage5 = (String) successMessage5.getHeaders().get(NotificationService.HEADER_ERROR);
-            assertTrue(errorMessage5.contains("Export failed"));
+            // the consumer throws so the message is dead-lettered and no finished notification is emitted
+            assertNull(output.receive(1000, NETWORK_EXPORT_FINISHED));
+            assertDeadLettered(startMessage5, NotificationService.HEADER_EXPORT_UUID);
 
             // nonexistent format
             UUID exportNetworkUuid6 = UUID.randomUUID();
@@ -333,12 +338,9 @@ class NetworkConversionTest {
             assertNotNull(startMessage6);
             assertEquals("JPEG", startMessage6.getHeaders().get(NotificationService.HEADER_FORMAT));
 
-            Message<byte[]> successMessage6 = output.receive(1000, NETWORK_EXPORT_FINISHED);
-            assertNotNull(successMessage6);
-            assertNotNull(successMessage6.getHeaders().get(NotificationService.HEADER_ERROR));
-            String errorMessage6 = (String) successMessage6.getHeaders().get(NotificationService.HEADER_ERROR);
-            assertNotNull(errorMessage6);
-            assertTrue(errorMessage6.contains("Export failed"));
+            // the consumer throws so the message is dead-lettered and no finished notification is emitted
+            assertNull(output.receive(1000, NETWORK_EXPORT_FINISHED));
+            assertDeadLettered(startMessage6, NotificationService.HEADER_EXPORT_UUID);
 
             UUID networkUuid = UUID.fromString("f3a85c9b-9594-4e55-8ec7-07ea965d24eb");
             networkConversionService.deleteAllEquipmentInfosByNetworkUuid(networkUuid);
@@ -505,6 +507,12 @@ class NetworkConversionTest {
 
         Message<byte[]> message = output.receive(1000, "case.import.start");
         assertEquals(receiver, message.getHeaders().get(NotificationService.HEADER_RECEIVER));
+
+        // the consumer throws so the message is dead-lettered and no succeeded notification is emitted
+        assertNull(output.receive(1000, "case.import.succeeded"));
+        NetworkConversionException importException = assertDeadLettered(message, NotificationService.HEADER_VARIANT_ID);
+        assertTrue(PowsyblWsProblemDetail.fromBytes(importException.getMessage().getBytes(StandardCharsets.UTF_8))
+                .getDetail().contains(IMPORT_CASE_ERROR_MESSAGE));
     }
 
     @Test
@@ -865,7 +873,6 @@ class NetworkConversionTest {
             assertEquals("testCase", startMessage1.getHeaders().get(NotificationService.HEADER_FILE_NAME));
 
             Message<byte[]> resultMessage1 = output.receive(1000, CASE_EXPORT_FINISHED);
-            assertNull(resultMessage1.getHeaders().get(NotificationService.HEADER_ERROR));
 
             doAnswer(invocation -> {
                 Path uploadedFilePath = invocation.getArgument(0);
@@ -887,7 +894,6 @@ class NetworkConversionTest {
             assertEquals("BIIDM", startMessage2.getHeaders().get(NotificationService.HEADER_FORMAT));
 
             Message<byte[]> resultMessage2 = output.receive(1000, CASE_EXPORT_FINISHED);
-            assertNull(resultMessage2.getHeaders().get(NotificationService.HEADER_ERROR));
 
             // fail because case not found
             mvc.perform(post("/v1/cases/{caseUuid}/convert/{format}", randomUuid, "BIIDM")
@@ -901,9 +907,9 @@ class NetworkConversionTest {
             Message<byte[]> startMessage3 = output.receive(1000, CASE_EXPORT_START);
             assertEquals("BIIDM", startMessage3.getHeaders().get(NotificationService.HEADER_FORMAT));
 
-            Message<byte[]> resultMessage3 = output.receive(1000, CASE_EXPORT_FINISHED);
-            String errorMessage3 = (String) resultMessage3.getHeaders().get(NotificationService.HEADER_ERROR);
-            assertTrue(errorMessage3.contains("Export failed for case testCase"));
+            // the consumer throws so the message is dead-lettered and no finished notification is emitted
+            assertNull(output.receive(1000, CASE_EXPORT_FINISHED));
+            assertDeadLettered(startMessage3, NotificationService.HEADER_EXPORT_UUID);
 
             // fail because network format does not exist
             mvc.perform(post("/v1/cases/{caseUuid}/convert/{format}", caseUuid, "JPEG")
@@ -917,10 +923,9 @@ class NetworkConversionTest {
             Message<byte[]> startMessage4 = output.receive(1000, CASE_EXPORT_START);
             assertEquals("JPEG", startMessage4.getHeaders().get(NotificationService.HEADER_FORMAT));
 
-            Message<byte[]> resultMessage4 = output.receive(1000, CASE_EXPORT_FINISHED);
-            String errorMessage4 = (String) resultMessage4.getHeaders().get(NotificationService.HEADER_ERROR);
-            assertNotNull(errorMessage4);
-            assertTrue(errorMessage4.contains("Export failed for case testCase"));
+            // the consumer throws so the message is dead-lettered and no finished notification is emitted
+            assertNull(output.receive(1000, CASE_EXPORT_FINISHED));
+            assertDeadLettered(startMessage4, NotificationService.HEADER_EXPORT_UUID);
 
             // export case with an absolut path as fileName
             mvc.perform(post("/v1/cases/{caseUuid}/convert/{format}", caseUuid, "XIIDM")
@@ -935,8 +940,25 @@ class NetworkConversionTest {
             assertEquals("/tmp/testCase", startMessage5.getHeaders().get(NotificationService.HEADER_FILE_NAME));
 
             Message<byte[]> resultMessage5 = output.receive(1000, CASE_EXPORT_FINISHED);
-            assertNull(resultMessage5.getHeaders().get(NotificationService.HEADER_ERROR));
-            // check that no temporary export directory is still present after conversions
+            assertNull(testChannelBinder.getLastError());
+
+            // fail because the upload to S3 fails after the export file has been written
+            doThrow(new IOException("S3 unavailable")).when(networkConversionService).uploadFile(any(Path.class), anyString());
+            mvc.perform(post("/v1/cases/{caseUuid}/convert/{format}", caseUuid, "XIIDM")
+                    .param("fileName", "testCase")
+                    .header("userId", "userId")
+                    .contentType(MediaType.APPLICATION_JSON_VALUE)
+                    .content("{ \"iidm.export.xml.indent\" : \"false\"}"))
+                .andExpect(status().isOk())
+                .andReturn();
+
+            Message<byte[]> startMessage6 = output.receive(1000, CASE_EXPORT_START);
+            assertNotNull(startMessage6);
+            assertNull(output.receive(1000, CASE_EXPORT_FINISHED));
+            NetworkConversionException uploadException = assertDeadLettered(startMessage6, NotificationService.HEADER_EXPORT_UUID);
+            assertInstanceOf(IOException.class, uploadException.getCause());
+
+            // check that no temporary export directory is still present after conversions (including the failed upload)
             List<Path> filesInWorkDir = Files.list(fileSystem.getPath(TMP_DIR)).toList();
             assertTrue(filesInWorkDir.isEmpty());
         }
@@ -1028,7 +1050,6 @@ class NetworkConversionTest {
             assertEquals("testCase", startMessage.getHeaders().get(NotificationService.HEADER_FILE_NAME));
 
             Message<byte[]> resultMessage = output.receive(1000, CASE_EXPORT_FINISHED);
-            assertNull(resultMessage.getHeaders().get(NotificationService.HEADER_ERROR));
 
             // check that no temporary export directory is still present after conversion
             List<Path> filesInWorkDir = Files.list(fileSystem.getPath(TMP_DIR)).toList();
@@ -1115,7 +1136,6 @@ class NetworkConversionTest {
             assertEquals("false", receivedParams.get("iidm.export.xml.indent"));
 
             Message<byte[]> resultMessage = output.receive(1000, CASE_EXPORT_FINISHED);
-            assertNull(resultMessage.getHeaders().get(NotificationService.HEADER_ERROR));
 
             assertEquals(exportUuid.toString(), resultMessage.getHeaders().get(NotificationService.HEADER_EXPORT_UUID, String.class));
 
@@ -1377,6 +1397,117 @@ class NetworkConversionTest {
         assertFalse(Files.exists(directoryDataSource.get().getDirectory()));
         assertTrue(Files.exists(dummyFileToKeep));
         Files.delete(dummyFileToKeep); // Cleanup since it's on the local filesystem
+    }
+
+    @Test
+    void testConsumeCaseExportStartRethrowsAndCleansUpOnUploadError() throws IOException {
+        UUID caseUuid = UUID.randomUUID();
+        Path tempDir = Files.createDirectory(fileSystem.getPath(TMP_DIR, "export_case_test"));
+        Path tempFile = Files.createFile(tempDir.resolve("testCase.xiidm.zip"));
+        doReturn(new ExportNetworkInfos("testCase", tempFile, 1L))
+                .when(networkConversionService).exportCase(eq(caseUuid), eq("XIIDM"), eq(CompressionType.ZIP), eq("testCase"), anyMap());
+        doThrow(new IOException("S3 unavailable")).when(networkConversionService).uploadFile(any(Path.class), anyString());
+
+        Consumer<Message<UUID>> consumer = networkConversionService.consumeCaseExportStart();
+        Message<UUID> message = buildCaseExportStartMessage(caseUuid);
+
+        // the exception must reach the binder so that the message is dead-lettered
+        NetworkConversionException exception = assertThrows(NetworkConversionException.class, () -> consumer.accept(message));
+        PowsyblWsProblemDetail problemDetail = PowsyblWsProblemDetail.fromBytes(exception.getMessage().getBytes(StandardCharsets.UTF_8));
+        assertEquals("network-conversion-server", problemDetail.getServer());
+        assertNotNull(problemDetail.getDetail());
+        assertTrue(problemDetail.getDetail().contains("S3 unavailable"));
+        assertInstanceOf(IOException.class, exception.getCause());
+
+        // no finished notification and the temporary export directory has been removed by the finally block
+        assertNull(output.receive(1000, CASE_EXPORT_FINISHED));
+        assertFalse(Files.exists(tempDir));
+    }
+
+    @Test
+    void testConsumeCaseExportStartRethrowsOnExportError() throws IOException {
+        UUID caseUuid = UUID.randomUUID();
+        doThrow(NetworkConversionException.createFailedCaseExport(new IOException("case not readable")))
+                .when(networkConversionService).exportCase(eq(caseUuid), eq("XIIDM"), eq(CompressionType.ZIP), eq("testCase"), anyMap());
+
+        Consumer<Message<UUID>> consumer = networkConversionService.consumeCaseExportStart();
+        Message<UUID> message = buildCaseExportStartMessage(caseUuid);
+
+        NetworkConversionException exception = assertThrows(NetworkConversionException.class, () -> consumer.accept(message));
+        PowsyblWsProblemDetail problemDetail = PowsyblWsProblemDetail.fromBytes(exception.getMessage().getBytes(StandardCharsets.UTF_8));
+        assertEquals("network-conversion-server", problemDetail.getServer());
+        assertEquals("Case export failed", problemDetail.getDetail());
+        assertInstanceOf(NetworkConversionException.class, exception.getCause());
+
+        verify(networkConversionService, never()).uploadFile(any(Path.class), anyString());
+        assertNull(output.receive(1000, CASE_EXPORT_FINISHED));
+    }
+
+    private static Message<UUID> buildCaseExportStartMessage(UUID caseUuid) {
+        return MessageBuilder.withPayload(caseUuid)
+                .setHeader(NotificationService.HEADER_FORMAT, "XIIDM")
+                .setHeader(NotificationService.HEADER_COMPRESSION, CompressionType.ZIP.name())
+                .setHeader(NotificationService.HEADER_FILE_NAME, "testCase")
+                .setHeader(NotificationService.HEADER_USER_ID, "userId")
+                .setHeader(NotificationService.HEADER_EXPORT_UUID, UUID.randomUUID().toString())
+                .build();
+    }
+
+    @Test
+    void testConsumeNetworkExportStartRethrowsAndCleansUpOnError() throws IOException {
+        Network network = createNetwork("test");
+        given(networkStoreClient.getNetwork(any(UUID.class), eq(PreloadingStrategy.ALL_COLLECTIONS_NEEDED_FOR_BUS_VIEW))).willReturn(network);
+        doThrow(new IOException("S3 unavailable")).when(networkConversionService).uploadFile(any(Path.class), anyString());
+
+        Message<UUID> message = MessageBuilder.withPayload(UUID.randomUUID())
+                .setHeader(NotificationService.HEADER_FORMAT, "XIIDM")
+                .setHeader(NotificationService.HEADER_COMPRESSION, CompressionType.ZIP.name())
+                .setHeader(NotificationService.HEADER_RECEIVER, "receiver")
+                .setHeader(NotificationService.HEADER_EXPORT_UUID, UUID.randomUUID().toString())
+                .build();
+        Consumer<Message<UUID>> consumer = networkConversionService.consumeNetworkExportStart();
+
+        // the exception must reach the binder so that the message is dead-lettered
+        NetworkConversionException exception = assertThrows(NetworkConversionException.class, () -> consumer.accept(message));
+        PowsyblWsProblemDetail problemDetail = PowsyblWsProblemDetail.fromBytes(exception.getMessage().getBytes(StandardCharsets.UTF_8));
+        assertEquals("network-conversion-server", problemDetail.getServer());
+        assertNotNull(problemDetail.getDetail());
+        assertTrue(problemDetail.getDetail().contains("S3 unavailable"));
+        assertInstanceOf(IOException.class, exception.getCause());
+
+        // no finished notification and the temporary export directory has been removed
+        assertNull(output.receive(1000, NETWORK_EXPORT_FINISHED));
+        try (Stream<Path> files = Files.list(fileSystem.getPath(TMP_DIR))) {
+            assertTrue(files.toList().isEmpty());
+        }
+    }
+
+    /**
+     * The test binder stores the message rejected by a consumer in {@link TestChannelBinder#getLastError()}:
+     * with the rabbit binder ({@code max-attempts: 1} and {@code auto-bind-dlq: true}) this message is the one
+     * republished to the {@code *.dlx.dlq} queue.
+     * Checks that the start message identified by {@code correlationHeader} has been rejected with a
+     * {@link NetworkConversionException} wrapping a {@link PowsyblWsProblemDetail}, then returns this exception.
+     */
+    private NetworkConversionException assertDeadLettered(Message<byte[]> startMessage, String correlationHeader) throws IOException {
+        Message<?> lastError = testChannelBinder.getLastError();
+        assertNotNull(lastError, "the start message should have been rejected to the dead letter queue");
+        MessagingException messagingException = assertInstanceOf(MessagingException.class, lastError.getPayload());
+        assertNotNull(messagingException.getFailedMessage());
+        Object expectedCorrelation = startMessage.getHeaders().get(correlationHeader);
+        assertNotNull(expectedCorrelation);
+        assertEquals(expectedCorrelation, messagingException.getFailedMessage().getHeaders().get(correlationHeader));
+
+        Throwable cause = messagingException;
+        while (cause != null && !(cause instanceof NetworkConversionException)) {
+            cause = cause.getCause();
+        }
+        NetworkConversionException exception = assertInstanceOf(NetworkConversionException.class, cause);
+        PowsyblWsProblemDetail problemDetail = PowsyblWsProblemDetail.fromBytes(exception.getMessage().getBytes(StandardCharsets.UTF_8));
+        assertEquals("network-conversion-server", problemDetail.getServer());
+
+        testChannelBinder.resetLastError();
+        return exception;
     }
 
     private void mockCaseExist(String ext, String caseUuid, boolean returnValue) {
