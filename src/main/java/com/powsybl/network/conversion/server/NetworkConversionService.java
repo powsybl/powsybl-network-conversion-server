@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2019-2025, RTE (http://www.rte-france.com)
+ * Copyright (c) 2019-2026, RTE (http://www.rte-france.com)
  * This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -25,6 +25,8 @@ import com.powsybl.network.conversion.server.dto.CompressionType;
 import com.powsybl.network.conversion.server.elasticsearch.EquipmentInfosService;
 import com.powsybl.network.store.client.NetworkStoreService;
 import com.powsybl.network.store.client.PreloadingStrategy;
+import com.powsybl.ws.commons.error.PowsyblWsProblemDetail;
+import com.powsybl.ws.commons.error.ServerNameProvider;
 import com.rabbitmq.client.LongString;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.tuple.Pair;
@@ -116,6 +118,8 @@ public class NetworkConversionService {
     private final ImportExportExecutionService importExportExecutionService;
     private final NetworkConversionObserver networkConversionObserver;
 
+    private final ServerNameProvider serverNameProvider;
+
     private final ObjectMapper objectMapper;
 
     private final S3Client s3Client;
@@ -131,6 +135,7 @@ public class NetworkConversionService {
                                     NetworkConversionExecutionService networkConversionExecutionService,
                                     NotificationService notificationService,
                                     NetworkConversionObserver networkConversionObserver,
+                                    ServerNameProvider serverNameProvider,
                                     ImportExportExecutionService importExportExecutionService,
                                     RestClient.Builder restClientBuilder,
                                     S3Client s3Client,
@@ -141,6 +146,7 @@ public class NetworkConversionService {
         this.networkConversionExecutionService = networkConversionExecutionService;
         this.notificationService = notificationService;
         this.networkConversionObserver = networkConversionObserver;
+        this.serverNameProvider = serverNameProvider;
         this.importExportExecutionService = importExportExecutionService;
         this.s3Client = s3Client;
         this.bucketName = bucketName;
@@ -205,19 +211,23 @@ public class NetworkConversionService {
 
     Consumer<Message<UUID>> consumeCaseImportStart() {
         return message -> {
-            UUID caseUuid = message.getPayload();
-            String variantId = message.getHeaders().get(NotificationService.HEADER_VARIANT_ID, String.class);
-            String reportUuidStr = message.getHeaders().get(NotificationService.HEADER_REPORT_UUID, String.class);
-            UUID reportUuid = reportUuidStr != null ? UUID.fromString(reportUuidStr) : null;
-            String receiver = message.getHeaders().get(NotificationService.HEADER_RECEIVER, String.class);
-            Map<String, Object> rawParameters = (Map<String, Object>) message.getHeaders().get(NotificationService.HEADER_IMPORT_PARAMETERS);
-            Map<String, Object> allImportParameters = new HashMap<>();
-            rawParameters.forEach(allImportParameters::put);
-            CaseInfos caseInfos = getCaseInfos(caseUuid);
-            getDefaultImportParameters(caseInfos).forEach(allImportParameters::putIfAbsent);
+            try {
+                UUID caseUuid = message.getPayload();
+                String variantId = message.getHeaders().get(NotificationService.HEADER_VARIANT_ID, String.class);
+                String reportUuidStr = message.getHeaders().get(NotificationService.HEADER_REPORT_UUID, String.class);
+                UUID reportUuid = reportUuidStr != null ? UUID.fromString(reportUuidStr) : null;
+                String receiver = message.getHeaders().get(NotificationService.HEADER_RECEIVER, String.class);
+                Map<String, Object> rawParameters = (Map<String, Object>) message.getHeaders().get(NotificationService.HEADER_IMPORT_PARAMETERS);
+                Map<String, Object> allImportParameters = new HashMap<>();
+                rawParameters.forEach(allImportParameters::put);
+                CaseInfos caseInfos = getCaseInfos(caseUuid);
+                getDefaultImportParameters(caseInfos).forEach(allImportParameters::putIfAbsent);
 
-            NetworkInfos networkInfos = importCase(caseUuid, variantId, reportUuid, caseInfos.getFormat(), allImportParameters);
-            notificationService.emitCaseImportSucceeded(networkInfos, caseInfos.getName(), caseInfos.getFormat(), receiver, allImportParameters);
+                NetworkInfos networkInfos = importCase(caseUuid, variantId, reportUuid, caseInfos.getFormat(), allImportParameters);
+                notificationService.emitCaseImportSucceeded(networkInfos, caseInfos.getName(), caseInfos.getFormat(), receiver, allImportParameters);
+            } catch (Exception e) {
+                throw NetworkConversionException.createConsumerFailure(PowsyblWsProblemDetail.fromException(e, serverNameProvider.serverName()).toString(), e);
+            }
         };
     }
 
@@ -253,10 +263,9 @@ public class NetworkConversionService {
                 );
                 String s3Key = exportRootPath + DELIMITER + exportUuid + DELIMITER + exportNetworkInfos.getTempFilePath().getFileName();
                 uploadFile(exportNetworkInfos.getTempFilePath(), s3Key);
-                notificationService.emitNetworkExportFinished(exportUuid, receiver, exportInfos, null, s3Key, exportContentType);
+                notificationService.emitNetworkExportFinished(exportUuid, receiver, exportInfos, s3Key, exportContentType);
             } catch (Exception e) {
-                notificationService.emitNetworkExportFinished(exportUuid, receiver, exportInfos, String.format("Export failed for network %s", fileName), null, exportContentType);
-                LOGGER.error(String.format("Export failed for network %s (uuid: %s):", fileName, networkUuid), e);
+                throw NetworkConversionException.createConsumerFailure(PowsyblWsProblemDetail.fromException(e, serverNameProvider.serverName()).toString(), e);
             } finally {
                 if (exportNetworkInfos != null) {
                     Path tempDir = exportNetworkInfos.getTempFilePath().getParent();
@@ -344,10 +353,9 @@ public class NetworkConversionService {
                 );
                 String s3Key = exportRootPath + DELIMITER + exportUuid + DELIMITER + exportNetworkInfos.getTempFilePath().getFileName();
                 uploadFile(exportNetworkInfos.getTempFilePath(), s3Key);
-                notificationService.emitCaseExportFinished(exportUuid, userId, null);
+                notificationService.emitCaseExportFinished(exportUuid, userId);
             } catch (Exception e) {
-                notificationService.emitCaseExportFinished(exportUuid, userId, String.format("Export failed for case %s", fileName));
-                LOGGER.error(String.format("Export failed for case %s (uuid: %s):", fileName, caseUuid), e);
+                throw NetworkConversionException.createConsumerFailure(PowsyblWsProblemDetail.fromException(e, serverNameProvider.serverName()).toString(), e);
             } finally {
                 if (exportNetworkInfos != null) {
                     Path tempDir = exportNetworkInfos.getTempFilePath().getParent();
