@@ -37,6 +37,10 @@ public final class NetworkConversionException extends RuntimeException {
         return new NetworkConversionException("The format: " + format + " is unsupported");
     }
 
+    public static NetworkConversionException createImporterNotFound(String format, UUID caseUuid) {
+        return new NetworkConversionException(String.format("No importer found for format '%s' (case '%s')", format, caseUuid));
+    }
+
     public static NetworkConversionException createEquipmentTypeUnknown(String type) {
         Objects.requireNonNull(type);
         return new NetworkConversionException("The equipment type : " + type + " is unknown");

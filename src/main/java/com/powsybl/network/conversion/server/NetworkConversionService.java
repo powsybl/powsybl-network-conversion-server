@@ -128,6 +128,8 @@ public class NetworkConversionService {
 
     private final String exportRootPath;
 
+    private final ImportersLoader importersLoader;
+
     public NetworkConversionService(@Value("${powsybl.services.case-server.base-uri:http://case-server/}") String caseServerBaseUri,
                                     @Value("${gridsuite.services.report-server.base-uri:http://report-server}") String reportServerURI,
                                     NetworkStoreService networkStoreService,
@@ -139,6 +141,7 @@ public class NetworkConversionService {
                                     ImportExportExecutionService importExportExecutionService,
                                     RestClient.Builder restClientBuilder,
                                     S3Client s3Client,
+                                    ImportersLoader importersLoader,
                                     @Value("${spring.cloud.aws.bucket:ws-bucket}") String bucketName,
                                     @Value("${powsybl-ws.s3.subpath.prefix:}${export-subpath}") String exportRootPath) {
         this.networkStoreService = networkStoreService;
@@ -151,6 +154,7 @@ public class NetworkConversionService {
         this.s3Client = s3Client;
         this.bucketName = bucketName;
         this.exportRootPath = exportRootPath;
+        this.importersLoader = importersLoader;
         this.fileSystem = FileSystems.getDefault();
 
         caseServerRest = restClientBuilder
@@ -190,8 +194,12 @@ public class NetworkConversionService {
         notificationService.emitCaseExportStart(caseUuid, fileName, format, compression, userId, exportUuid, formatParameters);
     }
 
+    private Importer findImporter(String format) {
+        return Importer.find(importersLoader, format, LocalComputationManager.getDefault(), ImportConfig.CACHE.get());
+    }
+
     Map<String, Object> getDefaultImportParameters(CaseInfos caseInfos) {
-        Importer importer = Importer.find(caseInfos.getFormat());
+        Importer importer = findImporter(caseInfos.getFormat());
         Map<String, Object> defaultValues = new HashMap<>();
         importer.getParameters()
                 .stream()
@@ -400,24 +408,27 @@ public class NetworkConversionService {
 
         AtomicReference<Long> startTime = new AtomicReference<>(System.nanoTime());
         ReportNode finalReporter = reporter;
-        Network network = networkConversionObserver.observeImportProcessing(caseFormat, () -> {
-            if (!importParameters.isEmpty()) {
-                Properties importProperties = new Properties();
-                importParameters.forEach((k, v) -> {
-                    if (v != null) {
-                        // String longer than 1024 bytes are converted to com.rabbitmq.client.LongString (https://docs.spring.io/spring-amqp/docs/3.0.0/reference/html/#message-properties-converters)
-                        importProperties.put(k, (v instanceof LongString) ? v.toString() : v);
-                    }
-                });
-                return networkStoreService.importNetwork(dataSource, finalReporter, importProperties, false);
-            } else {
-                return networkStoreService.importNetwork(dataSource, finalReporter, false);
-            }
-        });
+        Network network = networkConversionObserver.observeImportProcessing(caseFormat, () ->
+                importNetwork(caseUuid, caseFormat, dataSource, importParameters, finalReporter));
         UUID networkUuid = networkStoreService.getNetworkUuid(network);
         LOGGER.trace("Import network '{}' : {} seconds", networkUuid, TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - startTime.get()));
         saveNetwork(network, networkUuid, variantId, rootReport, reportUuid);
         return new NetworkInfos(networkUuid, network.getId());
+    }
+
+    private Network importNetwork(UUID caseUuid, String caseFormat, CaseDataSourceClient dataSource, Map<String, Object> importParameters, ReportNode finalReporter) {
+        Importer importer = findImporter(caseFormat);
+        if (importer == null) {
+            throw NetworkConversionException.createImporterNotFound(caseFormat, caseUuid);
+        }
+        Properties importProperties = new Properties();
+        importParameters.forEach((k, v) -> {
+            if (v != null) {
+                // String longer than 1024 bytes are converted to com.rabbitmq.client.LongString (https://docs.spring.io/spring-amqp/docs/3.0.0/reference/html/#message-properties-converters)
+                importProperties.put(k, (v instanceof LongString) ? v.toString() : v);
+            }
+        });
+        return importer.importData(dataSource, networkStoreService.getNetworkFactory(), importProperties, finalReporter);
     }
 
     public NetworkInfos importCase(UUID caseUuid, String variantId, UUID reportUuid, String caseFormat, Map<String, Object> importParameters) {
@@ -587,7 +598,7 @@ public class NetworkConversionService {
 
     ImportExportFormatMeta getCaseImportParameters(UUID caseUuid) {
         CaseInfos caseInfos = getCaseInfos(caseUuid);
-        Importer importer = Importer.find(caseInfos.getFormat());
+        Importer importer = findImporter(caseInfos.getFormat());
         List<ParamMeta> paramsMeta = importer.getParameters()
                 .stream()
                 .filter(pp -> pp.getScope().equals(ParameterScope.FUNCTIONAL))
@@ -612,7 +623,12 @@ public class NetworkConversionService {
             return importCase(caseUuid, null, UUID.randomUUID(), caseFormat, new HashMap<>());
         } else {  // import using the given boundaries
             CaseDataSourceClient dataSource = new CgmesCaseDataSourceClient(caseServerRest, caseUuid, boundaries);
-            Network network = networkConversionObserver.observeImportTotal(caseFormat, () -> networkStoreService.importNetwork(dataSource));
+            Map<String, Object> importParameters = Collections.emptyMap();
+            Network network = networkConversionObserver.observeImportTotal(caseFormat, () -> {
+                Network n = importNetwork(caseUuid, caseFormat, dataSource, importParameters, ReportNode.NO_OP);
+                networkStoreService.flush(n);
+                return n;
+            });
             UUID networkUuid = networkStoreService.getNetworkUuid(network);
             return new NetworkInfos(networkUuid, network.getId());
         }
