@@ -147,9 +147,25 @@ class NetworkConversionTest {
     @MockitoBean
     private S3Client s3Client;
 
+    @MockitoBean
+    private ImportersLoader importersLoader;
+
+    private Importer xiidmImporter;
+
+    private Importer cgmesImporter;
+
+    private NetworkFactory networkFactory;
+
     @BeforeEach
     void setup() throws IOException {
         fileSystem = Jimfs.newFileSystem(provideJimfsUnixConfigurationWithPosixFileAttributes());
+
+        xiidmImporter = spy(new XMLImporter());
+        cgmesImporter = spy(new CgmesImport());
+        given(importersLoader.loadImporters()).willReturn(List.of(xiidmImporter, cgmesImporter));
+
+        networkFactory = new NetworkFactoryImpl();
+        given(networkStoreClient.getNetworkFactory()).willReturn(networkFactory);
 
         networkConversionService.setFileSystem(fileSystem);
         networkConversionService.setCaseServerRest(caseServerRest);
@@ -175,7 +191,7 @@ class NetworkConversionTest {
             ReadOnlyDataSource dataSource = new ResourceDataSource("testCase", new ResourceSet("", "testCase.xiidm"));
             Network network = new XMLImporter().importData(dataSource, new NetworkFactoryImpl(), null);
 
-            given(networkStoreClient.importNetwork(any(ReadOnlyDataSource.class), any(ReportNode.class), any(Boolean.class))).willReturn(network);
+            doReturn(network).when(xiidmImporter).importData(any(ReadOnlyDataSource.class), eq(networkFactory), any(Properties.class), any(ReportNode.class));
             UUID randomUuid = UUID.fromString("78e13f90-f351-4c2e-a383-2ad08dd5f8fb");
             given(networkStoreClient.getNetworkUuid(network)).willReturn(randomUuid);
 
@@ -227,6 +243,8 @@ class NetworkConversionTest {
                 .param("caseFormat", "XIIDM"))
                 .andExpect(status().isOk());
 
+            assertImporterSelectedByFormatOnly();
+            verify(cgmesImporter, never()).importData(any(ReadOnlyDataSource.class), any(NetworkFactory.class), any(Properties.class), any(ReportNode.class));
             verify(networkStoreClient).cloneVariant(randomUuid, VariantManagerConstants.INITIAL_VARIANT_ID, "first_variant_id");
             verify(networkStoreClient).cloneVariant(randomUuid, VariantManagerConstants.INITIAL_VARIANT_ID, "second_variant_id");
             //Since the test reuses the same network object, we manually clone the variants so that the rest of the test works
@@ -380,8 +398,6 @@ class NetworkConversionTest {
             Map<String, Object> importParameters = new HashMap<>();
             importParameters.put("randomImportParameters", "randomImportValue");
 
-            given(networkStoreClient.importNetwork(any(ReadOnlyDataSource.class), any(ReportNode.class), any(Properties.class), any(Boolean.class))).willReturn(network);
-
             mvc.perform(post("/v1/networks")
                     .contentType(MediaType.APPLICATION_JSON)
                     .content(new ObjectMapper().writeValueAsString(importParameters))
@@ -391,6 +407,10 @@ class NetworkConversionTest {
                     .param("isAsyncRun", "false")
                     .param("caseFormat", "XIIDM"))
                     .andExpect(status().isOk());
+
+            Properties expectedImportProperties = new Properties();
+            expectedImportProperties.put("randomImportParameters", "randomImportValue");
+            verify(xiidmImporter).importData(any(ReadOnlyDataSource.class), eq(networkFactory), eq(expectedImportProperties), any(ReportNode.class));
 
             // test without report
             mvc.perform(post("/v1/networks")
@@ -430,7 +450,7 @@ class NetworkConversionTest {
         String caseUuid = UUID.randomUUID().toString();
         String receiver = "test receiver";
         given(networkStoreClient.getNetworkUuid(network)).willReturn(randomUuid);
-        given(networkStoreClient.importNetwork(any(ReadOnlyDataSource.class), any(ReportNode.class), any(Properties.class), any(Boolean.class))).willReturn(network);
+        doReturn(network).when(xiidmImporter).importData(any(ReadOnlyDataSource.class), eq(networkFactory), any(Properties.class), any(ReportNode.class));
 
         given(caseServerRest.get()
             .uri(eq("/v1/cases/" + caseUuid + "/infos"))
@@ -466,6 +486,27 @@ class NetworkConversionTest {
         Importer.find("XIIDM").getParameters().stream().forEach(parameter -> expectedParams.put(parameter.getName(), parameter.getDefaultValue()));
         expectedParams.put("iidm.import.xml.with-automation-systems", false);
         assertEquals(expectedParams, message.getHeaders().get(NotificationService.HEADER_IMPORT_PARAMETERS));
+
+        assertImporterSelectedByFormatOnly();
+    }
+
+    @Test
+    void testImportWithUnknownFormat() {
+        UUID caseUuid = UUID.fromString("47b85a5c-44ec-4afc-9f7e-29e63368e83d");
+
+        NetworkConversionException exception = assertThrows(NetworkConversionException.class,
+                () -> networkConversionService.importCase(caseUuid, null, null, "UNKNOWN_FORMAT", EMPTY_PARAMETERS));
+        assertTrue(exception.getMessage().contains(String.format("No importer found for format 'UNKNOWN_FORMAT' (case '%s')", caseUuid)));
+
+        assertImporterSelectedByFormatOnly();
+        verify(xiidmImporter, never()).importData(any(ReadOnlyDataSource.class), any(NetworkFactory.class), any(Properties.class), any(ReportNode.class));
+        verify(cgmesImporter, never()).importData(any(ReadOnlyDataSource.class), any(NetworkFactory.class), any(Properties.class), any(ReportNode.class));
+        verify(networkStoreClient, never()).flush(any(Network.class));
+    }
+
+    private void assertImporterSelectedByFormatOnly() {
+        verify(xiidmImporter, never()).exists(any(ReadOnlyDataSource.class));
+        verify(cgmesImporter, never()).exists(any(ReadOnlyDataSource.class));
     }
 
     @Test
@@ -477,8 +518,7 @@ class NetworkConversionTest {
         String caseUuid = UUID.randomUUID().toString();
         String receiver = "test receiver";
         given(networkStoreClient.getNetworkUuid(network)).willReturn(randomUuid);
-        given(networkStoreClient.importNetwork(any(ReadOnlyDataSource.class), any(ReportNode.class), any(Properties.class),
-                any(Boolean.class))).willThrow(new NullPointerException(IMPORT_CASE_ERROR_MESSAGE));
+        doThrow(new NullPointerException(IMPORT_CASE_ERROR_MESSAGE)).when(xiidmImporter).importData(any(ReadOnlyDataSource.class), eq(networkFactory), any(Properties.class), any(ReportNode.class));
 
         given(caseServerRest.get()
                     .uri(eq("/v1/cases/" + caseUuid + "/infos"))
@@ -560,8 +600,8 @@ class NetworkConversionTest {
         boundaries.add(new BoundaryInfos("urn:uuid:3e3f7738-aab9-4284-a965-71d5cd151f71", "20201205T1000Z__ENTSOE_TPBD_004.xml", tpbdContent));
 
         Network network = new CgmesImport().importData(CgmesConformity1Catalog.microGridBaseCaseBE().dataSource(), new NetworkFactoryImpl(), null);
-        given(networkStoreClient.importNetwork(any(ReadOnlyDataSource.class))).willReturn(network);
-        given(networkStoreClient.importNetwork(any(ReadOnlyDataSource.class), any(ReportNode.class), any(Boolean.class))).willReturn(network);
+
+        doReturn(network).when(cgmesImporter).importData(any(ReadOnlyDataSource.class), eq(networkFactory), any(Properties.class), any(ReportNode.class));
         given(networkStoreClient.getNetworkUuid(network)).willReturn(networkUuid);
 
         given(caseServerRest.get()
@@ -595,6 +635,12 @@ class NetworkConversionTest {
 
         assertEquals("{\"networkUuid\":\"" + networkUuid + "\",\"networkId\":\"urn:uuid:d400c631-75a0-4c30-8aed-832b0d282e73\"}",
                 mvcResult.getResponse().getContentAsString());
+
+        // both the "with boundaries" and "without boundaries" paths use the CGMES importer directly
+        assertImporterSelectedByFormatOnly();
+        verify(cgmesImporter, times(2)).importData(any(ReadOnlyDataSource.class), eq(networkFactory), any(Properties.class), any(ReportNode.class));
+        verify(xiidmImporter, never()).importData(any(ReadOnlyDataSource.class), any(NetworkFactory.class), any(Properties.class), any(ReportNode.class));
+        verify(networkStoreClient, times(2)).flush(network);
     }
 
     @Test
@@ -605,13 +651,14 @@ class NetworkConversionTest {
         networkConversionService.setReportServerRest(reportServerRest);
 
         Network network = new CgmesImport().importData(CgmesConformity1Catalog.microGridBaseCaseBE().dataSource(), new NetworkFactoryImpl(), null);
-        given(networkStoreClient.importNetwork(any(ReadOnlyDataSource.class), any(ReportNode.class), any(Boolean.class))).willAnswer((Answer<Network>) invocationOnMock -> {
-            var reportNode = invocationOnMock.getArgument(1, ReportNode.class);
+
+        doAnswer((Answer<Network>) invocationOnMock -> {
+            var reportNode = invocationOnMock.getArgument(3, ReportNode.class);
             reportNode.newReportNode()
                     .withMessageTemplate("test")
                     .add();
             return network;
-        });
+        }).when(cgmesImporter).importData(any(ReadOnlyDataSource.class), eq(networkFactory), any(Properties.class), any(ReportNode.class));
         given(networkStoreClient.getNetworkUuid(network)).willReturn(networkUuid);
 
         given(reportServerRest.put()
@@ -638,10 +685,12 @@ class NetworkConversionTest {
             .param("caseUuid", caseUuid.toString())
             .param("reportUuid", reportUuid.toString())
             .param("isAsyncRun", "false")
-            .param("caseFormat", "XIIDM"))
+            .param("caseFormat", "CGMES"))
             .andExpect(status().isOk())
             .andReturn();
 
+        verify(networkStoreClient).flush(network);
+        assertImporterSelectedByFormatOnly();
         assertEquals("{\"networkUuid\":\"" + networkUuid + "\",\"networkId\":\"urn:uuid:d400c631-75a0-4c30-8aed-832b0d282e73\"}",
                 mvcResult.getResponse().getContentAsString());
     }
@@ -660,8 +709,8 @@ class NetworkConversionTest {
             .willReturn("testCase");
 
         Network network = createNetwork("test");
-        given(networkStoreClient.importNetwork(any(ReadOnlyDataSource.class), any(ReportNode.class), any(Boolean.class)))
-                .willThrow(NetworkConversionException.createFailedNetworkSaving(networkUuid, NetworkConversionException.createEquipmentTypeUnknown(NetworkImpl.class.getSimpleName())));
+        doThrow(NetworkConversionException.createFailedNetworkSaving(networkUuid, NetworkConversionException.createEquipmentTypeUnknown(NetworkImpl.class.getSimpleName())))
+                .when(xiidmImporter).importData(any(ReadOnlyDataSource.class), eq(networkFactory), any(Properties.class), any(ReportNode.class));
         given(networkStoreClient.getNetworkUuid(network)).willReturn(networkUuid);
 
         given(reportServerRest.put()
@@ -690,7 +739,7 @@ class NetworkConversionTest {
         networkConversionService.setReportServerRest(reportServerRest);
 
         Network network = createNetwork("test");
-        given(networkStoreClient.importNetwork(any(ReadOnlyDataSource.class), any(ReportNode.class), any(Boolean.class))).willReturn(network);
+        doReturn(network).when(xiidmImporter).importData(any(ReadOnlyDataSource.class), eq(networkFactory), any(Properties.class), any(ReportNode.class));
         doThrow(NetworkConversionException.createFailedNetworkSaving(networkUuid, NetworkConversionException.createEquipmentTypeUnknown(NetworkImpl.class.getSimpleName())))
                 .when(networkStoreClient).flush(network);
         given(networkStoreClient.getNetworkUuid(network)).willReturn(networkUuid);
