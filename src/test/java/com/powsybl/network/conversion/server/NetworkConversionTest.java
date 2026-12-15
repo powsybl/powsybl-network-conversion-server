@@ -1010,6 +1010,9 @@ class NetworkConversionTest {
             // check that no temporary export directory is still present after conversions (including the failed upload)
             List<Path> filesInWorkDir = Files.list(fileSystem.getPath(TMP_DIR)).toList();
             assertTrue(filesInWorkDir.isEmpty());
+
+            assertImporterSelectedByFormatOnly();
+            verify(cgmesImporter, never()).importData(any(ReadOnlyDataSource.class), any(NetworkFactory.class), any(Properties.class), any(ReportNode.class));
         }
     }
 
@@ -1103,6 +1106,9 @@ class NetworkConversionTest {
             // check that no temporary export directory is still present after conversion
             List<Path> filesInWorkDir = Files.list(fileSystem.getPath(TMP_DIR)).toList();
             assertTrue(filesInWorkDir.isEmpty());
+
+            assertImporterSelectedByFormatOnly();
+            verify(cgmesImporter, never()).importData(any(ReadOnlyDataSource.class), any(NetworkFactory.class), any(Properties.class), any(ReportNode.class));
         }
     }
 
@@ -1197,6 +1203,9 @@ class NetworkConversionTest {
             }
             assertTrue(filenames.containsAll(List.of("testCase_EQ.xml", "testCase_SV.xml", "testCase_SSH.xml", "testCase_TP.xml")));
             assertEquals(exportUuid.toString(), resultMessage.getHeaders().get(NotificationService.HEADER_EXPORT_UUID, String.class));
+
+            assertImporterSelectedByFormatOnly();
+            verify(cgmesImporter, never()).importData(any(ReadOnlyDataSource.class), any(NetworkFactory.class), any(Properties.class), any(ReportNode.class));
         }
     }
 

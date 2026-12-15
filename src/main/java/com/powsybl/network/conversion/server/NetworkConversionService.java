@@ -570,8 +570,8 @@ public class NetworkConversionService {
         Optional<ParamMeta> paramExtensions = caseImportParameters.getParameters().stream().filter(param -> param.getName().endsWith("extensions") && param.getType() == STRING_LIST).findFirst();
         paramExtensions.ifPresent(paramMeta -> importProperties.put(paramMeta.getName(), paramMeta.getPossibleValues()));
 
-        Network network = Network.read(dataSource, LocalComputationManager.getDefault(), ImportConfig.load(),
-                importProperties, NetworkFactory.find("NetworkStore"), new ImportersServiceLoader(), ReportNode.NO_OP);
+        Importer importer = findImporter(caseImportParameters.getFormatName(), caseUuid);
+        Network network = importer.importData(dataSource, networkStoreService.getNetworkFactory(), importProperties, ReportNode.NO_OP);
         String fileOrNetworkName = fileName != null ? fileName : DataSourceUtil.getBaseName(dataSource.getBaseName());
         long networkSize = network.getBusView().getBusStream().count();
         return getExportNetworkInfos(network, format, compression, fileOrNetworkName, exportProperties, networkSize);
