@@ -1153,7 +1153,7 @@ class NetworkConversionTest {
 
     @Test
     void testTieLinesAreNotIndexed() throws Exception {
-        Network network = Network.create("test", "test");
+        Network network = new NetworkFactoryImpl().createNetwork("test", "test");
         Substation s1 = network.newSubstation().setId("S1").add();
         Substation s2 = network.newSubstation().setId("S2").add();
         VoltageLevel vl1 = s1.newVoltageLevel().setId("VL").setNominalV(1f).setTopologyKind(TopologyKind.NODE_BREAKER).add();
@@ -1177,7 +1177,7 @@ class NetworkConversionTest {
     }
 
     private static Network createNetwork(String prefix) {
-        Network network = NetworkFactory.findDefault().createNetwork(prefix + "network", "test");
+        Network network = new NetworkFactoryImpl().createNetwork(prefix + "network", "test");
         Substation p1 = network.newSubstation()
                 .setId(prefix + "P1")
                 .setCountry(Country.FR)
