@@ -1,8 +1,9 @@
 /**
- * Copyright (c) 2022, RTE (http://www.rte-france.com)
+ * Copyright (c) 2022-2026, RTE (http://www.rte-france.com)
  * This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ * SPDX-License-Identifier: MPL-2.0
  */
 package com.powsybl.network.conversion.server;
 
@@ -44,7 +45,6 @@ public class NotificationService {
     public static final String HEADER_FILE_NAME = "fileName";
     public static final String HEADER_USER_ID = "userId";
     public static final String HEADER_EXPORT_UUID = "exportUuid";
-    public static final String HEADER_ERROR = "error";
     public static final String HEADER_S3_KEY = "s3Key";
     public static final String HEADER_EXPORT_CONTENT_TYPE = "exportContentType";
 
@@ -102,22 +102,20 @@ public class NotificationService {
                 .build());
     }
 
-    public void emitNetworkExportFinished(UUID exportUuid, String receiver, String exportInfos, String error, String s3Key, String exportContentType) {
+    public void emitNetworkExportFinished(UUID exportUuid, String receiver, String exportInfos, String s3Key, String exportContentType) {
         sendNetworkExportFinishedMessage(MessageBuilder.withPayload("")
                 .setHeader(HEADER_RECEIVER, receiver)
                 .setHeader(HEADER_EXPORT_INFOS, exportInfos)
                 .setHeader(HEADER_S3_KEY, s3Key)
                 .setHeader(HEADER_EXPORT_UUID, exportUuid != null ? exportUuid.toString() : null)
-                .setHeader(HEADER_ERROR, error)
                 .setHeader(HEADER_EXPORT_CONTENT_TYPE, exportContentType)
                 .build());
     }
 
-    public void emitCaseExportFinished(UUID exportUuid, String userId, String error) {
+    public void emitCaseExportFinished(UUID exportUuid, String userId) {
         sendCaseExportFinishedMessage(MessageBuilder.withPayload("")
                 .setHeader(HEADER_USER_ID, userId)
                 .setHeader(HEADER_EXPORT_UUID, exportUuid != null ? exportUuid.toString() : null)
-                .setHeader(HEADER_ERROR, error)
                 .build());
     }
 

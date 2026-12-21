@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2019-2025, RTE (http://www.rte-france.com)
+ * Copyright (c) 2019-2026, RTE (http://www.rte-france.com)
  * This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -25,6 +25,8 @@ import com.powsybl.network.conversion.server.dto.CompressionType;
 import com.powsybl.network.conversion.server.elasticsearch.EquipmentInfosService;
 import com.powsybl.network.store.client.NetworkStoreService;
 import com.powsybl.network.store.client.PreloadingStrategy;
+import com.powsybl.ws.commons.error.PowsyblWsProblemDetail;
+import com.powsybl.ws.commons.error.ServerNameProvider;
 import com.rabbitmq.client.LongString;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.tuple.Pair;
@@ -116,6 +118,8 @@ public class NetworkConversionService {
     private final ImportExportExecutionService importExportExecutionService;
     private final NetworkConversionObserver networkConversionObserver;
 
+    private final ServerNameProvider serverNameProvider;
+
     private final ObjectMapper objectMapper;
 
     private final S3Client s3Client;
@@ -131,6 +135,7 @@ public class NetworkConversionService {
                                     NetworkConversionExecutionService networkConversionExecutionService,
                                     NotificationService notificationService,
                                     NetworkConversionObserver networkConversionObserver,
+                                    ServerNameProvider serverNameProvider,
                                     ImportExportExecutionService importExportExecutionService,
                                     RestClient.Builder restClientBuilder,
                                     S3Client s3Client,
@@ -141,6 +146,7 @@ public class NetworkConversionService {
         this.networkConversionExecutionService = networkConversionExecutionService;
         this.notificationService = notificationService;
         this.networkConversionObserver = networkConversionObserver;
+        this.serverNameProvider = serverNameProvider;
         this.importExportExecutionService = importExportExecutionService;
         this.s3Client = s3Client;
         this.bucketName = bucketName;
@@ -205,19 +211,23 @@ public class NetworkConversionService {
 
     Consumer<Message<UUID>> consumeCaseImportStart() {
         return message -> {
-            UUID caseUuid = message.getPayload();
-            String variantId = message.getHeaders().get(NotificationService.HEADER_VARIANT_ID, String.class);
-            String reportUuidStr = message.getHeaders().get(NotificationService.HEADER_REPORT_UUID, String.class);
-            UUID reportUuid = reportUuidStr != null ? UUID.fromString(reportUuidStr) : null;
-            String receiver = message.getHeaders().get(NotificationService.HEADER_RECEIVER, String.class);
-            Map<String, Object> rawParameters = (Map<String, Object>) message.getHeaders().get(NotificationService.HEADER_IMPORT_PARAMETERS);
-            Map<String, Object> allImportParameters = new HashMap<>();
-            rawParameters.forEach(allImportParameters::put);
-            CaseInfos caseInfos = getCaseInfos(caseUuid);
-            getDefaultImportParameters(caseInfos).forEach(allImportParameters::putIfAbsent);
+            try {
+                UUID caseUuid = message.getPayload();
+                String variantId = message.getHeaders().get(NotificationService.HEADER_VARIANT_ID, String.class);
+                String reportUuidStr = message.getHeaders().get(NotificationService.HEADER_REPORT_UUID, String.class);
+                UUID reportUuid = reportUuidStr != null ? UUID.fromString(reportUuidStr) : null;
+                String receiver = message.getHeaders().get(NotificationService.HEADER_RECEIVER, String.class);
+                Map<String, Object> rawParameters = (Map<String, Object>) message.getHeaders().get(NotificationService.HEADER_IMPORT_PARAMETERS);
+                Map<String, Object> allImportParameters = new HashMap<>();
+                rawParameters.forEach(allImportParameters::put);
+                CaseInfos caseInfos = getCaseInfos(caseUuid);
+                getDefaultImportParameters(caseInfos).forEach(allImportParameters::putIfAbsent);
 
-            NetworkInfos networkInfos = importCase(caseUuid, variantId, reportUuid, caseInfos.getFormat(), allImportParameters);
-            notificationService.emitCaseImportSucceeded(networkInfos, caseInfos.getName(), caseInfos.getFormat(), receiver, allImportParameters);
+                NetworkInfos networkInfos = importCase(caseUuid, variantId, reportUuid, caseInfos.getFormat(), allImportParameters);
+                notificationService.emitCaseImportSucceeded(networkInfos, caseInfos.getName(), caseInfos.getFormat(), receiver, allImportParameters);
+            } catch (Exception e) {
+                throw NetworkConversionException.createConsumerFailure(PowsyblWsProblemDetail.fromException(e, serverNameProvider.serverName()).toString(), e);
+            }
         };
     }
 
@@ -253,10 +263,9 @@ public class NetworkConversionService {
                 );
                 String s3Key = exportRootPath + DELIMITER + exportUuid + DELIMITER + exportNetworkInfos.getTempFilePath().getFileName();
                 uploadFile(exportNetworkInfos.getTempFilePath(), s3Key);
-                notificationService.emitNetworkExportFinished(exportUuid, receiver, exportInfos, null, s3Key, exportContentType);
+                notificationService.emitNetworkExportFinished(exportUuid, receiver, exportInfos, s3Key, exportContentType);
             } catch (Exception e) {
-                notificationService.emitNetworkExportFinished(exportUuid, receiver, exportInfos, String.format("Export failed for network %s", fileName), null, exportContentType);
-                LOGGER.error(String.format("Export failed for network %s (uuid: %s):", fileName, networkUuid), e);
+                throw NetworkConversionException.createConsumerFailure(PowsyblWsProblemDetail.fromException(e, serverNameProvider.serverName()).toString(), e);
             } finally {
                 if (exportNetworkInfos != null) {
                     Path tempDir = exportNetworkInfos.getTempFilePath().getParent();
@@ -344,10 +353,9 @@ public class NetworkConversionService {
                 );
                 String s3Key = exportRootPath + DELIMITER + exportUuid + DELIMITER + exportNetworkInfos.getTempFilePath().getFileName();
                 uploadFile(exportNetworkInfos.getTempFilePath(), s3Key);
-                notificationService.emitCaseExportFinished(exportUuid, userId, null);
+                notificationService.emitCaseExportFinished(exportUuid, userId);
             } catch (Exception e) {
-                notificationService.emitCaseExportFinished(exportUuid, userId, String.format("Export failed for case %s", fileName));
-                LOGGER.error(String.format("Export failed for case %s (uuid: %s):", fileName, caseUuid), e);
+                throw NetworkConversionException.createConsumerFailure(PowsyblWsProblemDetail.fromException(e, serverNameProvider.serverName()).toString(), e);
             } finally {
                 if (exportNetworkInfos != null) {
                     Path tempDir = exportNetworkInfos.getTempFilePath().getParent();
@@ -764,9 +772,9 @@ public class NetworkConversionService {
         return exportProperties;
     }
 
-    private ExportNetworkInfos getExportNetworkInfos(Network network, String format, CompressionType compression,
-                                                      String fileOrNetworkName, Properties exportProperties,
-                                                      long networkSize) {
+    ExportNetworkInfos getExportNetworkInfos(Network network, String format, CompressionType compression,
+                                              String fileOrNetworkName, Properties exportProperties,
+                                              long networkSize) {
         Path tempDir = null;
         try {
             tempDir = Files.createTempDirectory(fileSystem.getPath(TMP_DIR), "export_", PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
@@ -778,17 +786,22 @@ public class NetworkConversionService {
             if (fileNames.isEmpty()) {
                 throw new IOException("No files were created during export");
             }
-            /* For iidm formats we put the format extension before compression extension
-             to solve the issue of filenames containing "." see the link below on how powsybl works
-             https://powsybl.readthedocs.io/projects/powsybl-core/en/stable/grid_exchange_formats/going_further/datasources.html#archive-datasource */
-            boolean isFormatIIDM = format.contains("IIDM");
-            String adjustedFileOrNetworkName = isFormatIIDM ? finalFileOrNetworkName + "." + format.toLowerCase() : finalFileOrNetworkName;
 
+            Optional<String> mainFileNameWithExtension = getMainFileNameWithExtension(finalFileOrNetworkName, fileNames);
             Path filePath = null;
             if (compression == CompressionType.ZIP) {
-                filePath = createZipFile(tempDir, adjustedFileOrNetworkName, fileNames);
+                // We assume that if no main file was produced, then it's a format where the data extension doesn't have to be repeated in the name of the zip file
+                filePath = createZipFile(tempDir, mainFileNameWithExtension.orElse(finalFileOrNetworkName), fileNames);
             } else if (compression == CompressionType.GZIP) {
-                filePath = createGzipFile(tempDir, adjustedFileOrNetworkName, fileNames.iterator().next());
+                String fileName;
+                if (fileNames.size() == 1) {
+                    // Only one file, we take it as is, it doesn't have to be the main file.
+                    fileName = fileNames.iterator().next();
+                } else {
+                    // In this case we ignore other files, user asked for gz which can only have one file. In the future we may want to error or switch to zip instead.
+                    fileName = mainFileNameWithExtension.orElseThrow(() -> createNoAppropriateFileNameException(compression, fileNames));
+                }
+                filePath = createGzipFile(tempDir, fileName);
             }
             return filePath != null ? new ExportNetworkInfos(filePath.getFileName().toString(), filePath, networkSize) : null;
         } catch (Exception e) {
@@ -797,6 +810,30 @@ public class NetworkConversionService {
             }
             throw NetworkConversionException.failedToStreamNetworkToFile(e);
         }
+    }
+
+    /*
+    We have several cases here:
+    - The exporter exports a simple file with the extension, so we retrieve the entire name with the extension
+    - The exporter exports the main file with companion files (with anonymized data for example),
+    the only file that should match is the main file with the extension
+    - The case of CGMES where several files are exported that does not match, so we return Optional.empty(),
+    and it should fall back for CGMES case where it is the expected bahavior.
+
+    This is sensitive because it relies on exporters implementation since APIs are not complete enough to be sure
+    we retrieve the main file if there is one
+     */
+    static Optional<String> getMainFileNameWithExtension(String finalFileOrNetworkName, Set<String> fileNames) {
+        String fileNamePrefix = finalFileOrNetworkName + ".";
+        return fileNames.stream()
+                .filter(fileName -> fileName.startsWith(fileNamePrefix) && fileName.length() > fileNamePrefix.length())
+                .findFirst();
+    }
+
+    static IllegalStateException createNoAppropriateFileNameException(CompressionType compressionType, Set<String> fileNames) {
+        return new IllegalStateException(
+                "Impossible to create a %s because the exporter didn't create an appropriate file name: %s"
+                        .formatted(compressionType, String.join(", ", fileNames)));
     }
 
     private Path createZipFile(Path tempDir, String fileOrNetworkName, Set<String> fileNames) throws IOException {
@@ -814,8 +851,8 @@ public class NetworkConversionService {
         return zipFile;
     }
 
-    private Path createGzipFile(Path tempDir, String fileOrNetworkName, String fileName) throws IOException {
-        Path gzipFile = tempDir.resolve(fileOrNetworkName + ".gz");
+    private Path createGzipFile(Path tempDir, String fileName) throws IOException {
+        Path gzipFile = tempDir.resolve(fileName + ".gz");
         try (
             InputStream is = Files.newInputStream(tempDir.resolve(fileName));
             GZIPOutputStream gos = new GZIPOutputStream(Files.newOutputStream(gzipFile))
